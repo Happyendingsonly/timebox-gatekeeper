@@ -19,6 +19,8 @@ struct Config: Codable {
     var bedtimeEnabled: Bool = true
     var bedtimeHour: Int = 22
     var bedtimeEndHour: Int = 1
+    /// Epoch seconds; while now < this, the bedtime curtain stays away ("skip tonight").
+    var bedtimeSkipUntil: Double? = nil
     /// Don't auto-dismiss a takeover while the user interacted in the last N seconds.
     var interactionGrace: TimeInterval = 45
 
@@ -41,6 +43,7 @@ struct Config: Codable {
         bedtimeEnabled = value(.bedtimeEnabled, true)
         bedtimeHour = value(.bedtimeHour, 22)
         bedtimeEndHour = value(.bedtimeEndHour, 1)
+        bedtimeSkipUntil = ((try? c.decodeIfPresent(Double.self, forKey: .bedtimeSkipUntil)) ?? nil)
         interactionGrace = value(.interactionGrace, 45)
     }
 
@@ -123,6 +126,13 @@ final class KeyableWindow: NSWindow {
 enum TakeoverContent {
     case gate            // webview on /gate
     case bedtime(snoozeAvailable: Bool)
+}
+
+/// If the app isn't active when the curtain appears, a normal NSButton eats
+/// the first click just to activate the app — which reads as "the snooze
+/// button doesn't work." Accept the first mouse so one click always counts.
+final class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Full-screen, always-on-top takeover across all displays.
@@ -260,8 +270,9 @@ final class GateWindowController: NSObject {
             stack.alignment = .centerX
 
             if snoozeAvailable {
-                let snooze = NSButton(title: "Snooze 10 min (your one snooze)", target: self, action: #selector(bedtimeSnoozeClicked))
+                let snooze = FirstMouseButton(title: "Snooze 10 min (your one snooze)", target: self, action: #selector(bedtimeSnoozeClicked))
                 snooze.bezelStyle = .rounded
+                snooze.controlSize = .large
                 stack.addArrangedSubview(snooze)
             } else {
                 let spent = NSTextField(labelWithString: "Snooze already spent tonight.")
@@ -298,7 +309,11 @@ final class GateWindowController: NSObject {
     }
 
     @objc private func bedtimeSnoozeClicked() {
-        onBedtimeSnooze?()
+        // Defer past the button's action dispatch — tearing the window down
+        // from inside its own click handler is asking for trouble.
+        DispatchQueue.main.async { [weak self] in
+            self?.onBedtimeSnooze?()
+        }
     }
 
     func dismiss() {
@@ -365,6 +380,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let bedtimeItem = NSMenuItem(title: "Bedtime curtain (9pm)", action: #selector(toggleBedtime), keyEquivalent: "")
         bedtimeItem.state = config.bedtimeEnabled ? .on : .off
         menu.addItem(bedtimeItem)
+        if config.bedtimeEnabled {
+            let skipped = (config.bedtimeSkipUntil ?? 0) > Date().timeIntervalSince1970
+            let skipItem = NSMenuItem(
+                title: skipped ? "Bedtime skipped tonight ✓" : "Skip bedtime tonight",
+                action: skipped ? nil : #selector(skipBedtimeTonight),
+                keyEquivalent: ""
+            )
+            menu.addItem(skipItem)
+        }
         menu.addItem(withTitle: "Set agent key…", action: #selector(setKey), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Gatekeeper", action: #selector(quit), keyEquivalent: "q")
@@ -393,8 +417,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let snoozedUntil, snoozedUntil > Date() { return }
         let hour = Calendar.current.component(.hour, from: Date())
 
-        // Bedtime beats everything else.
-        if inBedtimeWindow(hour: hour) {
+        // Bedtime beats everything else — unless tonight is skipped.
+        let bedtimeSkipped = (config.bedtimeSkipUntil ?? 0) > Date().timeIntervalSince1970
+        if inBedtimeWindow(hour: hour), !bedtimeSkipped {
             let snoozeAvailable = bedtimeSnoozeDay != Self.dayString()
             lastStatus = "Bedtime 🌙"
             statusItem.button?.title = "🚪🌙"
@@ -489,6 +514,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleBedtime() {
         config.bedtimeEnabled.toggle()
         config.save()
+        rebuildMenu()
+        checkNow()
+    }
+
+    @objc private func skipBedtimeTonight() {
+        // Skip through the end of the current-or-upcoming window: the next
+        // time the clock reads bedtimeEndHour:00 is exactly that boundary.
+        let next = Calendar.current.nextDate(
+            after: Date(),
+            matching: DateComponents(hour: config.bedtimeEndHour, minute: 0),
+            matchingPolicy: .nextTime
+        ) ?? Date().addingTimeInterval(4 * 3600)
+        config.bedtimeSkipUntil = next.timeIntervalSince1970
+        config.save()
+        if gate.showingBedtime {
+            gate.dismiss()
+            schedulePoll()
+        }
         rebuildMenu()
         checkNow()
     }
