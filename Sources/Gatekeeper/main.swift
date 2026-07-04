@@ -12,8 +12,27 @@ struct Config: Codable {
     var gatePollInterval: TimeInterval = 15
     /// Also require a journal entry today before the gate releases.
     var requireJournal: Bool = false
-    /// Hour of day (0-23) after which enforcement starts. Before this, mornings are free.
-    var enforceFromHour: Int = 5
+    /// Enforcement window: gate only between these hours (Romo's day: 8am–10pm).
+    var enforceFromHour: Int = 8
+    var enforceUntilHour: Int = 22
+
+    init() {}
+
+    // Tolerant decoding: missing keys fall back to defaults so adding fields
+    // never wipes an existing config (and its saved agent key).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            ((try? c.decodeIfPresent(T.self, forKey: key)) ?? nil) ?? fallback
+        }
+        agentKey = value(.agentKey, "")
+        baseURL = value(.baseURL, "https://timeboxinglife.com")
+        pollInterval = value(.pollInterval, 300)
+        gatePollInterval = value(.gatePollInterval, 15)
+        requireJournal = value(.requireJournal, false)
+        enforceFromHour = value(.enforceFromHour, 8)
+        enforceUntilHour = value(.enforceUntilHour, 22)
+    }
 
     static var dir: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -83,6 +102,14 @@ func fetchReadiness(config: Config, completion: @escaping (ReadinessResult) -> V
 
 // MARK: - Takeover window
 
+/// Borderless NSWindows refuse key/main status by default, which silently
+/// blocks all keyboard input (and focus-dependent clicks) in the webview —
+/// this subclass is what makes the sign-in form typable.
+final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 /// Full-screen, always-on-top window showing the /gate page.
 /// Release paths: readiness turns ready (auto), or hold ⌥+Esc ~3s (escape hatch).
 final class GateWindowController: NSObject {
@@ -99,7 +126,7 @@ final class GateWindowController: NSObject {
         NSApp.setActivationPolicy(.regular)
 
         for (i, screen) in NSScreen.screens.enumerated() {
-            let win = NSWindow(
+            let win = KeyableWindow(
                 contentRect: screen.frame,
                 styleMask: [.borderless],
                 backing: .buffered,
@@ -148,9 +175,15 @@ final class GateWindowController: NSObject {
                 win.contentView = v
             }
             win.makeKeyAndOrderFront(nil)
+            if i == 0, let wv = webView { win.makeFirstResponder(wv) }
             windows.append(win)
         }
         NSApp.activate(ignoringOtherApps: true)
+        // Re-assert key status on the gate window (activation can steal it).
+        if let main = windows.first {
+            main.makeKeyAndOrderFront(nil)
+            if let wv = webView { main.makeFirstResponder(wv) }
+        }
 
         // Escape hatch: hold Option+Escape for ~3 seconds.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
@@ -239,7 +272,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func checkNow() {
         if let snoozedUntil, snoozedUntil > Date() { return }
         let hour = Calendar.current.component(.hour, from: Date())
-        if hour < config.enforceFromHour, !gate.isShowing { return }
+        let inWindow = hour >= config.enforceFromHour && hour < config.enforceUntilHour
+        if !inWindow {
+            // Outside the day window (before 8am / after 10pm): never gate,
+            // and release any takeover that's still up.
+            if gate.isShowing { gate.dismiss(); schedulePoll() }
+            lastStatus = "Off hours (\(config.enforceFromHour):00–\(config.enforceUntilHour):00)"
+            statusItem.button?.title = "🚪🌙"
+            rebuildMenu()
+            return
+        }
 
         fetchReadiness(config: config) { [weak self] result in
             guard let self else { return }
