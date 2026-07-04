@@ -135,14 +135,38 @@ final class FirstMouseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// Google blocks OAuth inside webviews that look embedded ("disallowed_useragent")
+/// and sign-in flows often open popups, which a bare WKWebView silently drops.
+/// Safari UA + loading popup requests in place makes the login actually work.
+let safariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+
+final class WebViewDelegate: NSObject, WKUIDelegate {
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        // window.open / target=_blank: load it in the same webview instead of dropping it.
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+}
+
 /// Full-screen, always-on-top takeover across all displays.
 /// Release paths: readiness turns ready / bedtime window ends (auto, only when
-/// the user has been idle past the grace period), or hold ⌥+Esc ~3s (hatch).
+/// the user has been idle past the grace period), hold ⌥+Esc ~3s, or the
+/// always-visible corner bail button (mouse-only escape — must never rely on
+/// the app being key, because macOS can refuse programmatic activation).
 final class GateWindowController: NSObject {
     private var windows: [NSWindow] = []
     private var webView: WKWebView?
+    private let webDelegate = WebViewDelegate()
     private var escapeHeldSince: Date?
     private var keyMonitor: Any?
+    private var keyAssertTimer: Timer?
     private(set) var lastInteraction = Date.distantPast
     private(set) var content: TakeoverContent?
     var onEscapeHatch: (() -> Void)?
@@ -200,6 +224,20 @@ final class GateWindowController: NSObject {
             if let wv = webView { main.makeFirstResponder(wv) }
         }
 
+        // macOS 14+ can refuse programmatic activation, leaving the keyboard
+        // pointed at the app underneath the takeover. Keep re-asserting until
+        // we're genuinely active and key.
+        keyAssertTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, let main = self.windows.first else { return }
+            if !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if main.isVisible, !main.isKeyWindow {
+                main.makeKeyAndOrderFront(nil)
+                if let wv = self.webView { main.makeFirstResponder(wv) }
+            }
+        }
+
         // Track interaction (so we never yank the screen mid-typing) and run
         // the ⌥+Esc escape hatch.
         keyMonitor = NSEvent.addLocalMonitorForEvents(
@@ -231,18 +269,27 @@ final class GateWindowController: NSObject {
 
     private func mainContentView(config: Config, content: TakeoverContent, frame: NSRect) -> NSView {
         let container = NSView(frame: frame)
-        let hint = NSTextField(labelWithString: "TimeBox Gatekeeper · hold ⌥⎋ 3s to bail out")
+        let hint = NSTextField(labelWithString: "TimeBox Gatekeeper · hold ⌥⎋ 3s or use the corner button to bail out")
         hint.textColor = NSColor.white.withAlphaComponent(0.35)
         hint.font = .systemFont(ofSize: 11)
         hint.translatesAutoresizingMaskIntoConstraints = false
 
+        // Mouse-only escape that works even if the app never becomes key.
+        let bail = FirstMouseButton(title: "Let me out (10 min)", target: self, action: #selector(bailClicked))
+        bail.bezelStyle = .rounded
+        bail.alphaValue = 0.6
+        bail.translatesAutoresizingMaskIntoConstraints = false
+
         switch content {
         case .gate:
             let wv = WKWebView(frame: frame)
+            wv.customUserAgent = safariUA
+            wv.uiDelegate = webDelegate
             wv.load(URLRequest(url: URL(string: config.baseURL + "/gate")!))
             wv.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(wv)
             container.addSubview(hint)
+            container.addSubview(bail)
             NSLayoutConstraint.activate([
                 wv.topAnchor.constraint(equalTo: container.topAnchor),
                 wv.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -24),
@@ -250,6 +297,8 @@ final class GateWindowController: NSObject {
                 wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                 hint.centerXAnchor.constraint(equalTo: container.centerXAnchor),
                 hint.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -5),
+                bail.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+                bail.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
             ])
             webView = wv
 
@@ -284,14 +333,23 @@ final class GateWindowController: NSObject {
             stack.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(stack)
             container.addSubview(hint)
+            container.addSubview(bail)
             NSLayoutConstraint.activate([
                 stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
                 stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 hint.centerXAnchor.constraint(equalTo: container.centerXAnchor),
                 hint.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -5),
+                bail.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+                bail.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
             ])
         }
         return container
+    }
+
+    @objc private func bailClicked() {
+        DispatchQueue.main.async { [weak self] in
+            self?.onEscapeHatch?()
+        }
     }
 
     private func curtainView(frame: NSRect) -> NSView {
@@ -319,6 +377,8 @@ final class GateWindowController: NSObject {
     func dismiss() {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
+        keyAssertTimer?.invalidate()
+        keyAssertTimer = nil
         escapeHeldSince = nil
         webView = nil
         content = nil
